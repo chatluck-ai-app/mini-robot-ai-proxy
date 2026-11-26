@@ -1,0 +1,9 @@
+{
+  "name": "mini-robot-ai-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AI chat proxy for Mini Robot Buddy (keeps provider keys server-side)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
+}
