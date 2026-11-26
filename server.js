@@ -9,6 +9,40 @@
 const http = require('http');
 
 const PROVIDER = (process.env.AI_PROVIDER || 'gemini').toLowerCase();
+// Abuse guards (free-quota protection). In-memory: fine for the single free-tier instance.
+const PER_IP_PER_MIN = parseInt(process.env.RATE_LIMIT_PER_MIN || '20', 10);
+const DAILY_CAP = parseInt(process.env.DAILY_CAP || '1500', 10);
+const MAX_MESSAGES = 20;
+const MAX_TOTAL_CHARS = 8000;
+const ipHits = new Map();   // ip -> [timestamps]
+let dayStamp = new Date().toISOString().slice(0, 10);
+let dayCount = 0;
+
+// Only trust the RIGHTMOST X-Forwarded-For entry (appended by Render's edge);
+// leftmost entries can be forged by the caller. Never trust XFF wholesale.
+function clientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    const parts = xff.split(',').map(x => x.trim()).filter(Boolean);
+    if (parts.length) return parts[parts.length - 1];
+  }
+  return (req.socket && req.socket.remoteAddress) || 'unknown';
+}
+
+function rateLimited(ip) {
+  const now = Date.now();
+  const arr = (ipHits.get(ip) || []).filter(t => now - t < 60000);
+  if (arr.length >= PER_IP_PER_MIN) { ipHits.set(ip, arr); return true; }
+  arr.push(now); ipHits.set(ip, arr);
+  if (ipHits.size > 5000) ipHits.clear();
+  return false;
+}
+
+function dailyCapped() {
+  const today = new Date().toISOString().slice(0, 10);
+  if (today !== dayStamp) { dayStamp = today; dayCount = 0; }
+  return dayCount >= DAILY_CAP;
+}
 const MODEL = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
 const KEY = process.env.GEMINI_API_KEY || '';
 
@@ -58,10 +92,16 @@ const server = http.createServer(async (req, res) => {
   req.on('end', async () => {
     let payload;
     try { payload = JSON.parse(body || '{}'); } catch { return json(res, 400, { error: 'bad_json' }); }
-    const msgs = Array.isArray(payload.messages) ? payload.messages.slice(-20) : null;
+    const ip = clientIp(req);
+    if (rateLimited(ip)) return json(res, 429, { error: 'rate_limit', message: 'too many requests from this client, slow down' });
+    if (dailyCapped()) return json(res, 429, { error: 'quota', message: 'service daily message cap reached, resets at midnight UTC' });
+    const msgs = Array.isArray(payload.messages) ? payload.messages.slice(-MAX_MESSAGES) : null;
     if (!msgs || !msgs.length) return json(res, 400, { error: 'messages_required' });
+    const totalChars = msgs.reduce((n, m) => n + String(m && m.text || '').length, 0);
+    if (totalChars > MAX_TOTAL_CHARS) return json(res, 413, { error: 'too_large', message: 'conversation text too long' });
     try {
       let reply;
+      dayCount++;
       if (PROVIDER === 'gemini') reply = await geminiChat(msgs);
       else return json(res, 500, { error: 'config', message: 'unknown AI_PROVIDER' });
       json(res, 200, { reply });

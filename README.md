@@ -8,6 +8,13 @@ Own service, separate from MAHDI AI. Keeps the AI provider key server-side; the 
   - `GEMINI_API_KEY` (required) - the free Gemini key. Server-side only.
   - `AI_PROVIDER` (optional, default `gemini`)
   - `GEMINI_MODEL` (optional, default `gemini-2.0-flash`)
+  - `RATE_LIMIT_PER_MIN` (optional, default 20 requests/min per client IP)
+  - `DAILY_CAP` (optional, default 1500 requests/day across the whole service)
+
+Abuse guards: per-IP sliding-window rate limit (client IP = rightmost X-Forwarded-For
+entry only; leftmost entries are forgeable), global daily cap, and request-size limits
+(max 20 messages, 8000 total chars, 64 KB body). Error codes: `rate_limit` (429),
+`quota` (429), `too_large` (413), `config` (500), `connection` (502).
 - `PORT` is set by Render automatically.
 
 ## Endpoints
