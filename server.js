@@ -18,15 +18,50 @@ const ipHits = new Map();   // ip -> [timestamps]
 let dayStamp = new Date().toISOString().slice(0, 10);
 let dayCount = 0;
 
-// Only trust the RIGHTMOST X-Forwarded-For entry (appended by Render's edge);
-// leftmost entries can be forged by the caller. Never trust XFF wholesale.
+// Client IP derivation (same logic as MAHDI v5.4, verified live on Render):
+//   client -> Cloudflare edge -> Render proxy -> Render internal (10.x) -> app
+// Every hop APPENDS; a caller can only forge entries on the LEFT. Find the rightmost
+// Cloudflare-range entry whose right side is only Cloudflare/private; the real client
+// is the entry just left of it. Anything else shares ONE "unknown" bucket (fail-safe).
+const net = require('net');
+function parseIp(s) {
+  const v = net.isIP(s);
+  if (v === 4) return { v, n: s.split('.').reduce((a, o) => (a << 8n) | BigInt(o), 0n), bits: 32 };
+  if (v === 6) {
+    let h = s.toLowerCase(); if (h.includes('.')) return null;
+    const [l, r = ''] = h.split('::');
+    const L = l ? l.split(':') : [], R = r ? r.split(':') : [];
+    const full = h.includes('::') ? [...L, ...Array(8 - L.length - R.length).fill('0'), ...R] : L;
+    return { v, n: full.reduce((a, g) => (a << 16n) | BigInt(parseInt(g || '0', 16)), 0n), bits: 128 };
+  }
+  return null;
+}
+const CF = ['173.245.48.0/20','103.21.244.0/22','103.22.200.0/22','103.31.4.0/22','141.101.64.0/18','108.162.192.0/18','190.93.240.0/20','188.114.96.0/20','197.234.240.0/22','198.41.128.0/17','162.158.0.0/15','104.16.0.0/13','104.24.0.0/14','172.64.0.0/13','131.0.72.0/22','2400:cb00::/32','2606:4700::/32','2803:f800::/32','2405:b500::/32','2405:8100::/32','2a06:98c0::/29','2c0f:f248::/32']
+  .map(c => { const [a, p] = c.split('/'); const ip = parseIp(a); return { v: ip.v, n: ip.n, bits: ip.bits, p: BigInt(p) }; });
+function inNet(ip, c) { if (ip.v !== c.v) return false; const sh = BigInt(ip.bits) - c.p; return (ip.n >> sh) === (c.n >> sh); }
+const isCf = ip => CF.some(c => inNet(ip, c));
+function isInternal(ip) {
+  if (ip.v === 4) { const o1 = Number(ip.n >> 24n), o2 = Number((ip.n >> 16n) & 255n);
+    return o1 === 10 || o1 === 127 || (o1 === 172 && o2 >= 16 && o2 <= 31) || (o1 === 192 && o2 === 168) || (o1 === 169 && o2 === 254); }
+  return ip.n === 1n || (ip.n >> 121n) === 0x7en || (ip.n >> 118n) === 0x3fan;
+}
 function clientIp(req) {
   const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    const parts = xff.split(',').map(x => x.trim()).filter(Boolean);
-    if (parts.length) return parts[parts.length - 1];
+  if (typeof xff !== 'string') return 'unknown';
+  const parts = xff.split(',').map(x => x.trim()).filter(Boolean);
+  const ents = [];
+  for (const p of parts) { const ip = parseIp(p); if (!ip) return 'unknown'; ents.push({ s: p, ip }); }
+  for (let i = ents.length - 2; i > 0; i--) {
+    if (!isCf(ents[i].ip)) continue;
+    if (ents.slice(i + 1).every(e => isCf(e.ip) || isInternal(e.ip))) {
+      const derived = ents[i - 1].s;
+      const cfh = (req.headers['cf-connecting-ip'] || '').trim();
+      if (cfh && cfh !== derived) return 'unknown';
+      return derived;
+    }
+    return 'unknown';
   }
-  return (req.socket && req.socket.remoteAddress) || 'unknown';
+  return 'unknown';
 }
 
 function rateLimited(ip) {
