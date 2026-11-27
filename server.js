@@ -120,7 +120,7 @@ async function geminiChat(messages) {
 }
 
 const server = http.createServer(async (req, res) => {
-  if (req.method === 'GET' && req.url === '/health') return json(res, 200, { ok: true, provider: PROVIDER, model: MODEL, keyConfigured: !!KEY });
+  if ((req.method === 'GET' || req.method === 'HEAD') && ['/health', '/healthz', '/'].includes((req.url || '').split('?')[0])) return json(res, 200, { ok: true });
   if (req.method !== 'POST' || req.url !== '/chat') return json(res, 404, { error: 'not_found' });
   let body = '';
   req.on('data', c => { body += c; if (body.length > 65536) req.destroy(); });
